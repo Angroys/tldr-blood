@@ -1,0 +1,7 @@
+namespace tldr.wire
+
+test "requests" {
+    let url = http.parse_url("http://pages.test:8080/a")?
+    assert request(url, "http://pages.test:8080/x", "a:b").starts_with("GET http://pages.test:8080/x HTTP/1.1\r\nHost: pages.test:8080\r\n")
+    assert request(url, "/", "a:b").contains("Proxy-Authorization: Basic YTpi\r\n")
+}

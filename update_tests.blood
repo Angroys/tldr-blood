@@ -1,0 +1,72 @@
+/// Updates over real HTTP from a small server on 127.0.0.1.
+namespace tldr
+
+priv struct Reply { path: str, head: str, body: Vec<u8> }
+
+priv fn ok(path: str, body: Vec<u8>) -> Reply {
+    Reply { path: path.clone(), head: "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n", body: body.clone() }
+}
+
+priv fn zipped(paths: Vec<str>) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for p in paths { a.put(p, std.bytes.of_str("# $p\n"), .Deflated)? }
+    zip.Archive.to_bytes(a)
+}
+
+/// Answers one connection per reply, in order. False when a request asks for something else.
+priv fn answer(listener: std.os.Fd, replies: Vec<Reply>) -> bool needs { std.sys.Net } {
+    try {
+        for r in replies {
+            let c = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move c)
+            let request = std.bytes.Bytes.new()
+            while !(request.to_str() ?? "").contains("\r\n\r\n") {
+                if std.sys.Net.recv_upto(c, mut request, 4096)? == 0 { return false }
+            }
+            if !(request.to_str() ?? "").starts_with("GET ${r.path} ") { return false }
+            std.sys.Net.send(c, std.bytes.of_str(r.head))?
+            std.sys.Net.send(c, r.body)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "pages and archives over HTTP on 127.0.0.1" {
+    provide { std.sys.Host, http.DnsLookup } {
+        provide { std.sys.Stdio.Null, std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("tldr-blood")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = "${tmp.path()}/cache"
+            let replies: Vec<Reply> = [
+                Reply { path: "/t-pages.de.zip", head: "HTTP/1.1 302 Found\r\nLocation: /moved.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", body: [] },
+                ok("/moved.zip", zipped(["common/tar.md"])?),
+                ok("/t-pages.en.zip", zipped(["common/tar.md", "linux/ip.md"])?),
+                ok("/t-pages.en.zip", zipped(["common/new.md", "../../escaped.md"])?),
+                ok("/pages/common/one.md", std.slice.to_vec(std.bytes.of_str("# one\n"))),
+                ok("http://pages.test/pages/common/two.md", std.slice.to_vec(std.bytes.of_str("# two\n"))),
+            ]
+            let listener = http.listen(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base = "http://127.0.0.1:$port/t.zip"
+            let source = "http://127.0.0.1:$port/pages"
+            let route = fetch.Route { proxies: proxy.Settings {} }
+            let through = fetch.Route { proxies: proxy.Settings { plain: proxy.read("127.0.0.1:$port") } }
+            let c = Config { root: root.clone(), pages_url: source.clone(), archive_url: base.clone(), use_cache: true, max_hours: 168 }
+            let served = scope {
+                let server = fork { answer(listener, replies) }
+                update(root, ["de", "en"], base, route)
+                update(root, ["en"], base, route)
+                assert downloads(c, source, "one", ["common"], ["en"], route)[0].page is .Some(_)
+                assert downloads(c, "http://pages.test/pages", "two", ["common"], ["en"], through)[0].page is .Some(_)
+                server.join()?
+            }
+            assert served
+            assert std.text.join(store.names(root, ["common", "linux"], ["en"]), " ") == "ip one tar two"
+            assert std.sys.Fs.read_text("$root/pages.de/common/tar.md")? == "# common/tar.md\n"
+            assert !std.sys.Fs.exists("${tmp.path()}/escaped.md")?
+            clear(root, ["en"])
+            assert !std.sys.Fs.exists("$root/pages")?
+        }
+    }
+}

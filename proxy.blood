@@ -1,0 +1,111 @@
+/// HTTP proxies, chosen from the environment as Python's urllib does: `http_proxy`, `https_proxy`,
+/// `all_proxy` is not used, `no_proxy`. On macOS the system's settings count when none is set.
+namespace tldr.proxy
+
+@derive(Eq, Show)
+pub struct Proxy { pub host: str, pub port: u16, pub login: str = "" }
+
+pub struct Settings {
+    pub plain: Option<Proxy> = .None
+    pub secure: Option<Proxy> = .None
+    pub except: Vec<str> = []
+    /// Skip the proxy for names without a dot.
+    pub simple_names: bool = false
+}
+
+/// Reads `http://user:password@host:port/`; the scheme and the login are optional.
+pub fn read(text: str) -> Option<Proxy> {
+    let rest = text.trim().clone()
+    let scheme_end = rest.find("://") ?? rest.len()
+    if scheme_end < rest.len() { rest = rest[scheme_end + 3..rest.len()].clone() }
+    let slash = rest.find("/") ?? rest.len()
+    rest = rest[0..slash].clone()
+    let login = ""
+    let at = rest.len()
+    while at > 0 && rest.byte(at - 1) != '@' { at -= 1 }
+    if at > 0 {
+        std.enc.push_percent_decode_lossy(mut login, rest[0..at - 1])
+        rest = rest[at..rest.len()].clone()
+    }
+    let colon = rest.len()
+    while colon > 0 && rest.byte(colon - 1) != ':' && rest.byte(colon - 1) != ']' { colon -= 1 }
+    let host = rest.clone()
+    let port: u16 = 80
+    if colon > 0 && rest.byte(colon - 1) == ':' {
+        let n = std.num.parse_u64(rest[colon..rest.len()]) catch { _ => return .None }
+        if n == 0 || n > 65535 { return .None }
+        port = n.to_u16()
+        host = rest[0..colon - 1].clone()
+    }
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.len() == 0 { return .None }
+    .Some(Proxy { host, port, login })
+}
+
+/// Reads what `scutil --proxy` prints.
+pub fn read_scutil(text: str) -> Settings {
+    let out = Settings {}
+    let (http_on, https_on) = (false, false)
+    let (http_host, https_host, http_port, https_port) = ("", "", "80", "80")
+    let in_list = false
+    for line in text.lines() {
+        let part = line.trim()
+        if part == "}" { in_list = false; continue }
+        let colon = part.find(" : ") ?? continue
+        let key = part[0..colon].clone()
+        let value = part[colon + 3..part.len()].clone()
+        if in_list { out.except.push(value); continue }
+        match key {
+            "ExceptionsList" => { in_list = true }
+            "HTTPEnable" => { http_on = value == "1" }
+            "HTTPSEnable" => { https_on = value == "1" }
+            "HTTPProxy" => { http_host = value }
+            "HTTPSProxy" => { https_host = value }
+            "HTTPPort" => { http_port = value }
+            "HTTPSPort" => { https_port = value }
+            "ExcludeSimpleHostnames" => { out.simple_names = value == "1" }
+            _ => {}
+        }
+    }
+    if http_on { out.plain = read("$http_host:$http_port") }
+    if https_on { out.secure = read("$https_host:$https_port") }
+    out
+}
+
+/// Lower-case names win over upper-case ones.
+priv fn either(name: str) -> str needs { std.sys.Env } {
+    let low = std.sys.Env.var(name) ?? ""
+    if low.len() > 0 { low } else { std.sys.Env.var(std.text.ascii_upper_str(name)) ?? "" }
+}
+
+pub fn from_system() -> Settings needs { std.sys.Env, std.sys.Process } {
+    let plain = either("http_proxy")
+    let secure = either("https_proxy")
+    let except = either("no_proxy")
+    if plain.len() > 0 || secure.len() > 0 || except.len() > 0 {
+        return Settings { plain: read(plain), secure: read(secure), except: except.split(",") }
+    }
+    if !(std.os.target() is .MacOs) { return Settings {} }
+    let command = std.sys.command("/usr/sbin/scutil")
+    std.sys.arg(mut command, "--proxy")
+    try { read_scutil(std.text.from_utf8_lossy(std.sys.run_bytes(command, 65_536)?.stdout)) } catch { std.sys.IoError { .. } => Settings {} }
+}
+
+/// Whether `host` is excepted: `*`, the name itself, or a domain it is in. `*.name` works too.
+pub fn Settings.excepts(s: Settings, host: str) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    if s.simple_names && !name.contains(".") { return true }
+    for raw in s.except {
+        let entry = std.text.ascii_lower_str(raw.trim())
+        if entry == "*" { return true }
+        if entry.starts_with("*") { entry = entry[1..entry.len()].clone() }
+        if entry.starts_with(".") { entry = entry[1..entry.len()].clone() }
+        if entry.len() > 0 && (name == entry || name.ends_with(".$entry")) { return true }
+    }
+    false
+}
+
+pub fn Settings.choose(s: Settings, url: http.Url) -> Option<Proxy> {
+    let found = if url.scheme is .Https { s.secure.clone() } else { s.plain.clone() }
+    if found is .Some(_) && !s.excepts(url.host) { found } else { .None }
+}

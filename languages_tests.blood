@@ -1,0 +1,32 @@
+namespace tldr.languages
+
+priv fn list(own: str, lang: str, language: str) -> str { std.text.join(preferred(own, lang, language), " ") }
+
+test "locale names" {
+    assert code("de_AT.UTF-8") == "de"
+    assert code("pt_BR.UTF-8") == "pt_BR"
+    assert code("pt") == "pt_PT"
+    assert code("zh_TW") == "zh_TW"
+    assert code("zh_CN") == "zh"
+}
+
+test "the table in the client specification" {
+    assert list("", "cz", "it:cz:de") == "it cz de en"
+    assert list("", "cz", "it:de:fr") == "it de fr cz en"
+    assert list("", "it", "") == "it en"
+    assert list("", "C", "it:cz") == "en"
+    assert list("", "C", "") == "en"
+}
+
+test "C and POSIX are ignored and TLDR_LANGUAGE comes first" {
+    assert list("", "C.UTF-8", "de") == "en"
+    assert list("", "de", "C:POSIX:fr") == "fr de en"
+    assert list("fr", "de", "it:fr") == "fr it de en"
+    assert list("fr", "C", "") == "fr en"
+}
+
+test "the original's cases" {
+    assert list("en", "fr_FR", "") == "en fr"
+    assert list("de", "cz_CZ", "ja_JA:cz_CZ") == "de ja cz en"
+    assert list("it", "C", "") == "it en"
+}

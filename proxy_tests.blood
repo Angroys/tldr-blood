@@ -1,0 +1,28 @@
+namespace tldr.proxy
+
+test "proxy addresses" {
+    assert read("http://me:p%40w@proxy.test:3128/") == .Some(Proxy { host: "proxy.test", port: 3128, login: "me:p@w" })
+    assert read("proxy.test") == .Some(Proxy { host: "proxy.test", port: 80 })
+    assert read("http://[::1]:8080") == .Some(Proxy { host: "::1", port: 8080 })
+    assert read("") == .None
+    assert read("http://x:99999") == .None
+}
+
+test "exceptions" {
+    let s = Settings { plain: read("p:1"), except: ["localhost", " .corp.test", "*.lan"] }
+    assert s.choose(http.parse_url("http://a.corp.test/")?) == .None
+    assert s.choose(http.parse_url("http://nas.lan/")?) == .None
+    assert s.choose(http.parse_url("http://LOCALHOST/")?) == .None
+    assert s.choose(http.parse_url("http://pages.test/")?) == read("p:1")
+    assert s.choose(http.parse_url("https://pages.test/")?) == .None
+    assert Settings { plain: read("p:1"), except: ["*"] }.choose(http.parse_url("http://a.test/")?) == .None
+}
+
+test "the settings of macOS" {
+    let s = read_scutil("<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  ExcludeSimpleHostnames : 1\n  HTTPEnable : 1\n  HTTPPort : 3128\n  HTTPProxy : proxy.test\n  HTTPSEnable : 0\n  HTTPSProxy : other.test\n}\n")
+    assert s.plain == .Some(Proxy { host: "proxy.test", port: 3128 })
+    assert s.secure == .None
+    assert s.excepts("a.local")
+    assert s.excepts("nas")
+    assert !s.excepts("a.test")
+}

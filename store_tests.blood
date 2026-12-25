@@ -1,0 +1,80 @@
+namespace tldr.store
+
+priv fn archive(paths: Vec<str>) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for p in paths { a.put(p, std.bytes.of_str("# $p\n"), .Deflated)? }
+    zip.Archive.to_bytes(a)
+}
+
+priv fn why(root: str, data: [u8]) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { let _ = install(root, "en", data)?; "installed" } catch {
+        Refused { why } => why
+    }
+}
+
+test "archive entries" {
+    assert classify("common/tar.md") == Member.Page { platform: "common", name: "tar" }
+    assert classify("common/a..b.md") == Member.Page { platform: "common", name: "a..b" }
+    assert classify("a/b/c.md") == Member.Page { platform: "a/b", name: "c" }
+    for p in ["LICENSE.md", "common/", "common/.md", "common/tar.txt"] { assert classify(p) == .Other }
+    for p in ["../tar.md", "common/../../x.md", "/etc/x.md", "common//x.md", "./x.md", "common/..", "..", "..\\x.md", "common/a\\b.md", "common/a\nb.md", ""] {
+        assert classify(p) == .Unsafe
+    }
+}
+
+test "install writes over the old pages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tldr-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/cache"
+        assert install(root, "en", archive(["common/tar.md", "osx/say.md", "LICENSE.md"])?)? == 2
+        assert std.text.join(names(root, ["osx", "common"], ["en"]), " ") == "say tar"
+        assert install(root, "en", archive(["common/new.md"])?)? == 1
+        assert std.text.join(names(root, ["osx", "common"], ["en"]), " ") == "new say tar"
+    }
+}
+
+test "a bad archive changes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tldr-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = "${tmp.path()}/cache"
+        let _ = install(root, "en", archive(["common/tar.md"])?)?
+        for bad in ["../../escape.md", "/escape.md", "common/../../escape.md", "..\\escape.md"] {
+            assert why(root, archive(["common/ok.md", bad.clone()])?).contains("outside the cache")
+        }
+        assert why(root, std.bytes.of_str("not a zip")) == "not a valid page archive"
+        let damaged = archive(["common/ok.md"])?
+        // The first payload byte follows the 30-byte header and the name.
+        damaged[30 + 12] = damaged[30 + 12] ^ 255
+        assert why(root, damaged) == "the archive is damaged"
+        assert std.text.join(names(root, ["common"], ["en"]), " ") == "tar"
+        assert !std.sys.Fs.exists("${tmp.path()}/escape.md")?
+    }
+}
+
+test "names are sorted and come once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("tldr-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let _ = install(root, "zh", archive(["common/git.md"])?)?
+        let _ = install(root, "en", archive(["common/git.md", "common/gitea.md", "linux/git.md", "linux/systemctl.md"])?)?
+        assert std.text.join(names(root, ["common", "linux"], ["zh", "en"]), " ") == "git gitea systemctl"
+    }
+}
+
+test "old pages do not count as recent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("tldr-blood")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        save(tmp.path(), "a", "common", "en", std.bytes.of_str("# a\n"))
+        let path = "${tmp.path()}/pages/common/a.md"
+        assert load_recent(path, 1) is .Some(_)
+        assert load_recent(path, -1) is .None
+        assert load(path) is .Some(_)
+        save(tmp.path(), "../../a", "common", "en", std.bytes.of_str("# a\n"))
+        save(tmp.path(), "a", "common", "../x", std.bytes.of_str("# a\n"))
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}

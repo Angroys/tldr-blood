@@ -1,0 +1,182 @@
+/// One HTTP request over a connection of its own, directly or through a proxy. Blood's own
+/// `http.ClientFetch` does neither proxies nor IPv6.
+namespace tldr.wire
+
+pub struct Failed { pub why: str, pub bad_certificate: bool = false }
+
+/// One answer: its status, where it points to, and its body.
+pub struct Answer { pub code: u16, pub location: str = "", pub body: Vec<u8> }
+
+priv fn port_of(url: http.Url) -> u16 { if url.port > 0 { url.port } else if url.scheme is .Https { 443 } else { 80 } }
+
+/// The request text; `target` is what follows GET.
+pub fn request(url: http.Url, target: str, login: str) -> str {
+    let port = port_of(url)
+    let usual = port == (if url.scheme is .Https { 443 } else { 80 })
+    let host = if usual { url.host.clone() } else { "${url.host}:$port" }
+    "GET $target HTTP/1.1\r\nHost: $host\r\nUser-Agent: tldr-blood\r\nAccept: */*\r\nAccept-Encoding: identity\r\n${authorization(login)}Connection: close\r\n\r\n"
+}
+
+priv fn authorization(login: str) -> str {
+    if login.len() == 0 { "" } else { "Proxy-Authorization: Basic ${std.enc.base64_str(login, .Standard)}\r\n" }
+}
+
+priv fn number(n: i32, words: str) -> str { "[Errno $n] $words" }
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut => "timed out"
+        .Other { code } => number(code, e.kind.message())
+        _ => "$e"
+    }
+}
+
+/// Connects to the first address of `host` that answers, IPv4 or IPv6.
+priv fn dial(host: str, port: u16) -> std.os.Fd needs { http.HostLookup, std.sys.Net } fails { Failed } {
+    let unknown = if std.os.target() is .Linux { number(-2, "Name or service not known") } else { number(8, "nodename nor servname provided, or not known") }
+    let addresses = http.HostLookup.resolve(host) catch { _ => fail Failed { why: unknown } }
+    let why = unknown.clone()
+    for a in addresses {
+        let ip = std.sys.IpAddr.parse(a) catch { _ => continue }
+        if std.tasks.scope_cancelled() { break }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
+            e => { why = io_text(e); continue }
+        }
+        return fd
+    }
+    fail Failed { why }
+}
+
+/// Asks the proxy for a tunnel. The server at the other end stays silent until TLS starts, so
+/// nothing can follow the reply's blank line.
+priv fn tunnel(fd: std.os.Fd, login: str, url: http.Url) needs { std.sys.Net, std.sys.Poll } fails { Failed, std.sys.IoError } {
+    let to = "${url.host}:${port_of(url)}"
+    std.sys.Net.send(fd, std.bytes.of_str("CONNECT $to HTTP/1.1\r\nHost: $to\r\nUser-Agent: tldr-blood\r\n${authorization(login)}\r\n"))?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let reply = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(reply.view_of())
+        if text.contains("\r\n\r\n") {
+            let code = if text.len() > 12 { text[9..12].clone() } else { "" }
+            if !code.starts_with("2") { fail Failed { why: "Tunnel connection failed: ${text.lines()[0][9..text.lines()[0].len()]}" } }
+            return
+        }
+        ready.clear()
+        if std.sys.Poll.wait(mut poller, mut ready, .Some(10_000_000_000))? == 0 { fail Failed { why: "timed out" } }
+        if reply.len() > 65_536 || std.sys.Net.recv_upto(fd, mut reply, 4096)? == 0 { fail Failed { why: "the proxy gave no answer" } }
+    }
+}
+
+/// Whether the reply read so far is all of it.
+priv fn is_whole(bytes: [u8]) -> bool {
+    let head = http.parse_reply_head(bytes, false) catch { _ => return false }
+    match head.framing {
+        .Empty => true
+        .Sized { len } => bytes.len() >= head.body_start + len
+        .Chunked => std.bytes.ends_with(bytes, b"\r\n\r\n") && (try { let _ = http.parse_reply_bounded(bytes, false, bytes.len())?; true } catch { _ => false })
+        .UntilClose => false
+    }
+}
+
+/// The words OpenSSL has for the same faults.
+priv fn tls_failed(e: tls.Error) -> Failed {
+    match e {
+        .Cert { fault, .. } => Failed { bad_certificate: true, why: match fault {
+            .UnknownIssuer => "unable to get local issuer certificate"
+            .Expired => "certificate has expired"
+            .NotYetValid => "certificate is not yet valid"
+            .NameMismatch | .NameConstraints => "Hostname mismatch"
+            _ => "$fault"
+        } }
+        // Alert 70 is protocol_version.
+        .Alert { code: 70, .. } => Failed { why: "[SSL] the server does not support TLS 1.3, the only version Blood has" }
+        .Io { fault } => Failed { why: io_text(fault) }
+        _ => Failed { why: "[SSL] $e" }
+    }
+}
+
+priv fn talk(move socket: http.Socket, text: str, idle_ms: u64, max: u64) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Failed }
+{
+    defer socket.close()
+    let bytes = std.bytes.Bytes.new()
+    try {
+        socket.write_all(std.bytes.of_str(text), http.read_deadline(std.sys.Clock.now(), idle_ms))?
+        // Looking for the end only when the size has doubled keeps this linear.
+        let checked: u64 = 0
+        while socket.read(mut bytes, 65_536, http.read_deadline(std.sys.Clock.now(), idle_ms))? > 0 {
+            if bytes.len() > max { fail Failed { why: "the answer is too large" } }
+            if bytes.len() < 65_536 || bytes.len() - checked >= 65_536 || socket.buffered() == 0 {
+                checked = bytes.len()
+                if is_whole(bytes.view_of()) { break }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail Failed { why: io_text(std.sys.IoError { kind, path }) }
+        Failed { why, bad_certificate } => fail Failed { why, bad_certificate }
+        e => fail tls_failed(e)
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Loads the trusted certificates, for all requests to share, if `url` needs them, which takes about 0.1 s on macOS.
+/// Otherwise the store is empty; it is also empty if loading fails, which `secure` reports.
+pub fn trust_for(url: str) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } {
+    let wanted = std.text.ascii_lower_str(url).starts_with("https:")
+    std.sync.Shared.new<tls.TrustStore>(if wanted { tls.TrustStore.system() catch { _ => tls.TrustStore.new() } } else { tls.TrustStore.new() })
+}
+
+/// Asks for `url`, through the proxy `p` if there is one: https through a tunnel, http directly.
+pub fn fetch(p: Option<tldr.proxy.Proxy>, url: http.Url, trust: std.sync.Shared<tls.TrustStore>, idle_ms: u64, max: u64) -> Answer
+    needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Failed }
+{
+    let bytes = if url.scheme is .Https { secure(p, url, trust, idle_ms, max)? } else {
+        let (host, port, target, login) = match p {
+            .Some(via) => (via.host.clone(), via.port, http.url_text(url), via.login.clone())
+            .None => (bare(url.host), port_of(url), url.target.clone(), "")
+        }
+        let fd = dial(host, port)?
+        let socket = http.Socket.from_fd(move fd) catch { e => fail Failed { why: io_text(e) } }
+        talk(move socket, request(url, target, login), idle_ms, max)?
+    }
+    let reply = http.parse_reply_bounded(bytes, false, max) catch { _ => fail Failed { why: "the answer is cut off or malformed" } }
+    Answer { code: reply.status, location: http.reply_header(reply, "Location") ?? "", body: reply.body }
+}
+
+/// An IPv6 address without its brackets.
+priv fn bare(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+priv fn secure(p: Option<tldr.proxy.Proxy>, url: http.Url, trust: std.sync.Shared<tls.TrustStore>, idle_ms: u64, max: u64) -> Vec<u8>
+    needs { http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { Failed }
+{
+    // Everything that can fail without the connection comes first, so nothing is left open.
+    let name = tls.ServerName.parse(bare(url.host)) catch { _ => fail Failed { why: "bad server name ${url.host}" } }
+    let seed = tls.array32(std.sys.Random.bytes(32) catch { _ => fail Failed { why: "no random numbers" } })
+    let loaded = trust.with({ t => t.len() }) > 0
+    let store = if loaded { trust.share() } else {
+        // A redirect from http to https gets here, and a store that would not load.
+        std.sync.Shared.new<tls.TrustStore>(tls.TrustStore.system() catch { e => fail tls_failed(e) })
+    }
+    let client = tls.Client.from_shared(name, move store, ["http/1.1"], [])
+    defer client.close()
+    let (host, port) = match p { .Some(via) => (via.host.clone(), via.port), .None => (bare(url.host), port_of(url)) }
+    let fd = dial(host, port)?
+    try {
+        if p is .Some(via) { tunnel(fd, via.login, url)? }
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Net.close_quiet(move fd); fail Failed { why: io_text(std.sys.IoError { kind, path }) } }
+        Failed { why, bad_certificate } => { std.sys.Net.close_quiet(move fd); fail Failed { why, bad_certificate } }
+    }
+    let start = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    let socket = try { http.Socket.handshake(move start, http.read_deadline(std.sys.Clock.now(), 10_000))? } catch {
+        std.sys.IoError { kind, path } => fail Failed { why: io_text(std.sys.IoError { kind, path }) }
+        e => fail tls_failed(e)
+    }
+    talk(move socket, request(url, url.target, ""), idle_ms, max)?
+}

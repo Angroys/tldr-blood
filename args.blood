@@ -1,0 +1,284 @@
+/// The command line, read the way Python's argparse reads the original's: shortened long options,
+/// joined short ones, `--name=value`, and the same messages.
+namespace tldr.args
+
+pub const PROG: str = "tldr-blood"
+pub const VERSION: str = "0.2.0"
+pub const PLATFORMS: [str; 9] = ["android", "freebsd", "linux", "netbsd", "openbsd", "osx", "sunos", "windows", "common"]
+const SHELLS: [str; 5] = ["bash", "zsh", "tcsh", "fish", "powershell"]
+
+/// A wrong command line; the text goes after `tldr-blood: error: `.
+pub struct BadUsage { pub why: str }
+
+@derive(Copy, Eq, Show)
+priv enum Id { Help, Version, Search, Update, Clear, Platform, List, Source, Color, Render, Language, Markdown, Short, Long, Completion }
+
+priv struct Spec { id: Id, names: Vec<str>, value: str = "", help: str }
+
+/// In the order of the help page, which is also the order of the ambiguity message.
+priv fn specs() -> Vec<Spec> {
+    [
+        Spec { id: .Help, names: ["-h", "--help"], help: "show this help message and exit" },
+        Spec { id: .Version, names: ["-v", "--version"], help: "show program's version number and exit" },
+        Spec { id: .Search, names: ["--search"], value: "\"KEYWORDS\"", help: "Search for a specific command from a query" },
+        Spec { id: .Update, names: ["-u", "--update", "--update_cache"], help: "Update the local cache of pages and exit" },
+        Spec { id: .Clear, names: ["-k", "--clear-cache"], help: "Delete the local cache of pages and exit" },
+        Spec { id: .Platform, names: ["-p", "--platform"], value: "PLATFORM", help: "Override the operating system [android, freebsd, linux, netbsd, openbsd, osx, sunos, windows, common]" },
+        Spec { id: .List, names: ["-l", "--list"], help: "List all available commands for operating system" },
+        Spec { id: .Source, names: ["-s", "--source"], value: "SOURCE", help: "Override the default page source" },
+        Spec { id: .Color, names: ["-c", "--color"], help: "Override color stripping" },
+        Spec { id: .Render, names: ["-r", "--render"], help: "Render local markdown files" },
+        Spec { id: .Language, names: ["-L", "--language"], value: "LANGUAGE", help: "Override the default language" },
+        Spec { id: .Markdown, names: ["-m", "--markdown"], help: "Just print the plain page file." },
+        Spec { id: .Short, names: ["--short-options"], help: "Display shortform options over longform" },
+        Spec { id: .Long, names: ["--long-options"], help: "Display longform options over shortform" },
+        Spec { id: .Completion, names: ["--print-completion"], value: "{bash,zsh,tcsh,fish,powershell}", help: "print shell completion script" },
+    ]
+}
+
+@derive(Eq, Show)
+pub enum Now { Help, Version, Completion { shell: str } }
+
+pub struct Options {
+    /// Help, version and completion win as soon as they are read, whatever follows.
+    pub now: Option<Now> = .None
+    pub search: str = ""
+    pub update: bool = false
+    pub clear: bool = false
+    pub platform: Option<str> = .None
+    pub list: bool = false
+    pub source: Option<str> = .None
+    pub color: bool = false
+    pub render: bool = false
+    pub language: Option<str> = .None
+    pub markdown: bool = false
+    pub short: bool = false
+    pub long: bool = false
+    pub words: Vec<str> = []
+}
+
+/// What one argument could mean: option `spec`, written as `name`, with a value attached or not.
+priv struct Match { spec: Option<u64>, name: str, attached: Option<str> = .None, equals: bool = false }
+
+priv fn named(all: Vec<Spec>, name: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].names.contains(name) { return .Some(i) } }
+    .None
+}
+
+/// Matches argparse's `^-\d+$|^-\d*\.\d+$`.
+priv fn is_negative_number(s: str) -> bool {
+    let i: u64 = 1
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if i == s.len() { return i > 1 }
+    if s.byte(i) != '.' || i + 1 == s.len() { return false }
+    for j in i + 1..s.len() { if !std.text.is_ascii_digit(s.byte(j)) { return false } }
+    true
+}
+
+/// The options `arg` can mean; none when it is a plain word.
+priv fn read(all: Vec<Spec>, arg: str) -> Vec<Match> {
+    if arg.len() < 2 || arg.byte(0) != '-' { return [] }
+    if named(all, arg) is .Some(i) { return [Match { spec: .Some(i), name: arg.clone() }] }
+    let eq = arg.find("=") ?? arg.len()
+    let head = arg[0..eq].clone()
+    let tail: Option<str> = if eq < arg.len() { .Some(arg[eq + 1..arg.len()].clone()) } else { .None }
+    let equals = tail is .Some(_)
+    if equals && named(all, head) is .Some(i) { return [Match { spec: .Some(i), name: head, attached: tail, equals }] }
+    let out: Vec<Match> = []
+    if arg.byte(1) == '-' {
+        for i in 0..all.len() {
+            for name in all[i].names {
+                if name.starts_with(head) { out.push(Match { spec: .Some(i), name: name.clone(), attached: tail.clone(), equals }) }
+            }
+        }
+    } else if arg.is_char_boundary(2) {
+        if named(all, arg[0..2].clone()) is .Some(i) {
+            out.push(Match { spec: .Some(i), name: arg[0..2].clone(), attached: .Some(arg[2..arg.len()].clone()) })
+        }
+    }
+    if out.len() > 0 { return out }
+    if is_negative_number(arg) || arg.contains(" ") { return [] }
+    [Match { spec: .None, name: arg.clone() }]
+}
+
+priv fn hex(mut out: str, b: u8) {
+    let digits = "0123456789abcdef"
+    let v = b.to_u64()
+    out.push(digits[v / 16..v / 16 + 1])
+    out.push(digits[v % 16..v % 16 + 1])
+}
+
+/// Python's `repr` of a string, for the messages that quote one.
+pub fn quoted(s: str) -> str {
+    let mark = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = mark.clone()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' { out.push("\\\\") }
+        else if b == '\n' { out.push("\\n") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '\t' { out.push("\\t") }
+        else if b == '\'' && mark == "'" { out.push("\\'") }
+        else if b < 32 || b == 127 { out.push("\\x"); hex(mut out, b) }
+        else if s.is_char_boundary(i) {
+            let end = i + 1
+            while !s.is_char_boundary(end) { end += 1 }
+            out.push(s[i..end])
+        }
+    }
+    out.push(mark)
+    out
+}
+
+priv fn choice(spec: Spec, value: str, allowed: [str]) fails { BadUsage } {
+    let names: Vec<str> = []
+    for a in allowed {
+        if a == value { return }
+        names.push("'$a'")
+    }
+    fail BadUsage { why: "argument ${std.text.join(spec.names, "/")}: invalid choice: ${quoted(value)} (choose from ${std.text.join(names, ", ")})" }
+}
+
+priv fn take(mut o: Options, spec: Spec, value: str) fails { BadUsage } {
+    match spec.id {
+        .Help => { if o.now is .None { o.now = .Some(.Help) } }
+        .Version => { if o.now is .None { o.now = .Some(.Version) } }
+        .Completion => {
+            choice(spec, value, SHELLS)?
+            o.now = .Some(.Completion { shell: value.clone() })
+        }
+        .Platform => { choice(spec, value, PLATFORMS)?; o.platform = .Some(value.clone()) }
+        .Search => { o.search = value.clone() }
+        .Source => { o.source = .Some(value.clone()) }
+        .Language => { o.language = .Some(value.clone()) }
+        .Update => { o.update = true }
+        .Clear => { o.clear = true }
+        .List => { o.list = true }
+        .Color => { o.color = true }
+        .Render => { o.render = true }
+        .Markdown => { o.markdown = true }
+        .Short => { o.short = true }
+        .Long => { o.long = true }
+    }
+}
+
+/// Reads the option at `at` and returns where the next argument starts.
+priv fn option(mut o: Options, mut extras: Vec<str>, all: Vec<Spec>, args: Vec<str>, at: u64, found: Vec<Match>) -> u64 fails { BadUsage } {
+    if found.len() > 1 {
+        let names: Vec<str> = []
+        for m in found { names.push(m.name.clone()) }
+        fail BadUsage { why: "ambiguous option: ${args[at]} could match ${std.text.join(names, ", ")}" }
+    }
+    let name = found[0].name.clone()
+    let attached = found[0].attached.clone()
+    let equals = found[0].equals
+    let .Some(index) = found[0].spec else { extras.push(args[at].clone()); return at + 1 }
+    // The options joined in one argument, taken only once all of it has been read.
+    let flags: Vec<u64> = []
+    let next = at + 1
+    let last: Option<(u64, str)> = .None
+    loop {
+        let spec = all[index]
+        let label = std.text.join(spec.names, "/")
+        let .Some(text) = attached else {
+            if spec.value.len() == 0 { flags.push(index); break }
+            // The two options with nargs=1 also accept something that looks like an option.
+            let any = spec.id == .Platform || spec.id == .Language
+            if next < args.len() && args[next] != "--" && (any || read(all, args[next]).len() == 0) {
+                last = .Some((index, args[next].clone()))
+                next += 1
+                break
+            }
+            fail BadUsage { why: "argument $label: expected ${if any { "1" } else { "one" }} argument" }
+        }
+        if spec.value.len() > 0 { last = .Some((index, text.clone())); break }
+        if name.starts_with("--") || text.len() == 0 || equals || text.starts_with("-") {
+            fail BadUsage { why: "argument $label: ignored explicit argument ${quoted(text)}" }
+        }
+        flags.push(index)
+        let end: u64 = 1
+        while !text.is_char_boundary(end) { end += 1 }
+        name = "-${text[0..end]}"
+        let .Some(following) = named(all, name) else { extras.push("-$text"); break }
+        index = following
+        equals = text.len() > end && text.byte(end) == '='
+        attached = if text.len() == end { .None } else if equals { .Some(text[end + 1..text.len()].clone()) } else { .Some(text[end..text.len()].clone()) }
+    }
+    for f in flags {
+        take(mut o, all[f], "")?
+        if o.now is .Some(_) { return next }
+    }
+    if last is .Some((f, value)) { take(mut o, all[f], value)? }
+    next
+}
+
+/// Like argparse, only the first run of plain words is the command: `git -l checkout` is refused.
+pub fn parse(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options {}
+    let all = specs()
+    let extras: Vec<str> = []
+    let have_words = false
+    let i: u64 = 0
+    while i < args.len() {
+        let dashes = args.len()
+        let end = i
+        while end < args.len() {
+            if args[end] == "--" { dashes = end; end = args.len(); break }
+            if read(all, args[end]).len() > 0 { break }
+            end += 1
+        }
+        if end > i {
+            for j in i..end {
+                if have_words { extras.push(args[j].clone()) }
+                else if j != dashes { o.words.push(args[j].clone()) }
+            }
+            have_words = true
+            i = end
+            continue
+        }
+        i = option(mut o, mut extras, all, args, i, read(all, args[i]))?
+        if o.now is .Some(_) { return o }
+    }
+    if extras.len() > 0 { fail BadUsage { why: "unrecognized arguments: ${std.text.join(extras, " ")}" } }
+    o
+}
+
+pub fn usage() -> str { "usage: $PROG command [options]\n" }
+
+priv fn wrapped(mut out: str, text: str, width: u64, indent: str) {
+    let used: u64 = 0
+    for word in text.split(" ") {
+        if used > 0 && used + 1 + word.len() > width { out.push("\n"); out.push(indent); used = 0 }
+        if used > 0 { out.push(" "); used += 1 }
+        out.push(word)
+        used += word.len()
+    }
+    out.push("\n")
+}
+
+priv fn entry(mut out: str, name: str, help: str, column: u64, width: u64) {
+    let indent = std.text.repeat(" ", column)
+    out.push("  ")
+    out.push(name)
+    if name.len() + 4 <= column { out.push(std.text.repeat(" ", column - 2 - name.len())) } else { out.push("\n"); out.push(indent) }
+    wrapped(mut out, help, width, indent)
+}
+
+/// The help page, laid out for a terminal `columns` wide.
+pub fn help(columns: u64) -> str {
+    let width = if columns > 2 { columns - 2 } else { 0 }
+    let column: u64 = if width >= 44 { 24 } else if width > 24 { width - 20 } else { 4 }
+    let rest: u64 = if width > column + 11 { width - column } else { 11 }
+    let out = usage()
+    out.push("\n")
+    wrapped(mut out, "Blood command line client for tldr", if width > 11 { width } else { 11 }, "")
+    out.push("\npositional arguments:\n")
+    entry(mut out, "command", "command to lookup", column, rest)
+    out.push("\noptions:\n")
+    for s in specs() {
+        let name = std.text.join(s.names, ", ")
+        if s.value.len() > 0 { name.push(" ${s.value}") }
+        entry(mut out, name, s.help, column, rest)
+    }
+    out
+}
