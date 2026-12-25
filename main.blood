@@ -1,0 +1,386 @@
+/// Shows short, example-based help pages from the tldr-pages project.
+namespace tldr
+
+const PAGES_URL: str = "https://raw.githubusercontent.com/tldr-pages/tldr/main/pages"
+const ARCHIVE_URL: str = "https://github.com/tldr-pages/tldr/releases/latest/download/tldr.zip"
+
+/// What the environment sets beyond colors and languages.
+priv struct Config {
+    root: str
+    pages_url: str
+    archive_url: str
+    use_cache: bool
+    max_hours: i64
+}
+
+/// Empty counts as unset.
+priv fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+struct BadNumber { text: str }
+
+/// A whole number as Python's `int` reads it.
+priv fn number(name: str, fallback: i64) -> i64 needs { std.sys.Env } fails { BadNumber } {
+    let .Some(raw) = std.sys.Env.var(name) else { return fallback }
+    let text = raw.trim().clone()
+    if text.starts_with("+") { text = text[1..text.len()].clone() }
+    // Single underscores between digits are fine for Python.
+    if text.contains("_") && !text.contains("__") && !text.starts_with("_") && !text.starts_with("-_") && !text.ends_with("_") { text = text.replace("_", "") }
+    std.num.parse_i64(text) catch { _ => fail BadNumber { text: raw } }
+}
+
+/// The account's home folder, which is what counts when HOME is unset.
+priv fn account_home() -> str needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let command = std.sys.command("/usr/bin/id")
+    std.sys.arg(mut command, "-P")
+    let text = try { std.text.from_utf8_lossy(std.sys.run_bytes(command, 65_536)?.stdout) } catch { std.sys.IoError { .. } => "" }
+    let fields = text.split(":")
+    if fields.len() == 10 && fields[8].starts_with("/") { fields[8].clone() } else { "" }
+}
+
+priv fn cache_root() -> str needs { std.sys.Env, std.sys.Process } {
+    let xdg = setting("XDG_CACHE_HOME")
+    if xdg.len() > 0 { return "$xdg/tldr" }
+    let home = setting("HOME")
+    if home.len() == 0 { home = account_home() }
+    if home.len() > 0 { "$home/.cache/tldr" } else { "" }
+}
+
+/// The first `tldr` folder in XDG_DATA_DIRS, which a package manager may have filled.
+priv fn system_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    for entry in setting("XDG_DATA_DIRS").split(":") {
+        if entry.len() == 0 { continue }
+        let path = "$entry/tldr"
+        let is_dir = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if is_dir { return path }
+    }
+    "/usr/share/tldr"
+}
+
+fn host_platform() -> str {
+    match std.os.target() {
+        .MacOs => "osx"
+        .Windows => "windows"
+        _ => "linux"
+    }
+}
+
+/// The current platform, `common`, then the others.
+fn every_platform(host: str) -> Vec<str> {
+    let out: Vec<str> = [host.clone(), "common"]
+    for p in args.PLATFORMS { if !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+/// Whether TLDR_PLATFORM may be `name`. The aliases are taken as they are, as in the original.
+fn is_platform_setting(name: str) -> bool {
+    match name {
+        "common" => false
+        "darwin" | "macos" | "win32" => true
+        _ => {
+            for p in args.PLATFORMS { if p == name { return true } }
+            false
+        }
+    }
+}
+
+priv fn colors_on(forced: bool) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if setting("ANSI_COLORS_DISABLED").len() > 0 || setting("NO_COLOR").len() > 0 { return false }
+    if forced || setting("FORCE_COLOR").len() > 0 { return true }
+    setting("TERM") != "dumb" && std.sys.Stdio.is_tty(1)
+}
+
+priv fn palette(on: bool) -> render.Palette needs { std.sys.Env } {
+    if !on { return render.Palette {} }
+    render.Palette {
+        on
+        name: render.style(std.sys.Env.var("TLDR_COLOR_NAME") ?? "bold")
+        description: render.style(setting("TLDR_COLOR_DESCRIPTION"))
+        example: render.style(std.sys.Env.var("TLDR_COLOR_EXAMPLE") ?? "green")
+        command: render.style(std.sys.Env.var("TLDR_COLOR_COMMAND") ?? "red")
+        parameter: render.style(setting("TLDR_COLOR_PARAMETER"))
+    }
+}
+
+fn length(short: bool, long: bool, fallback: str) -> render.Length {
+    if short && long { .Both }
+    else if short { .Short }
+    else if long { .Long }
+    else if fallback == "short" { .Short }
+    else if fallback == "both" { .Both }
+    else { .Long }
+}
+
+fn archive_url(base: str, language: str) -> str {
+    let end = if base.len() > 4 { base.len() - 4 } else { 0 }
+    "${base[0..base.floor_char_boundary(end)]}-pages.$language.zip"
+}
+
+fn page_url(source: str, name: str, platform: str, language: str) -> str {
+    let folder = if language == "en" { source.clone() } else { "$source.$language" }
+    "$folder/$platform/${fetch.encoded(name)}.md"
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn print(bytes: [u8]) -> u8 needs { std.sys.Stdio } {
+    try { if std.sys.Stdio.write_out_or_broken_pipe(bytes)? { 0 } else { 1 } } catch { std.sys.IoError { .. } => 1 }
+}
+
+priv fn print_names(names: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(names.len() * 16 + 1)
+    for name in names { out.push_str(name); out.push_byte('\n') }
+    if names.len() == 0 { out.push_byte('\n') }
+    print(out.view_of())
+}
+
+bundle Web = { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+
+fn update(root: str, languages: Vec<str>, base: str, route: fetch.Route) needs { Web, std.sys.Stdio } {
+    let trust = wire.trust_for(base)
+    defer trust.release()
+    for language in languages {
+        let url = archive_url(base, language)
+        let why = try {
+            let count = store.install(root, language, fetch.get(url, route, trust, 60_000)?)?
+            let _ = print("Updated cache for language $language: $count entries\n")
+            continue
+        } catch {
+            store.Refused { why } => why
+            e => e.text()
+        }
+        if std.tasks.scope_cancelled() { return }
+        let _ = print("Error: Unable to update cache for language $language from $url\n")
+        say("${args.PROG}: $why")
+    }
+}
+
+fn clear(root: str, languages: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    for language in languages {
+        let dir = store.pages_dir(root, language)
+        let there = try { let _ = std.sys.Fs.list(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !there || !store.is_component("pages.$language") { let _ = print("No cache directory found for language $language\n"); continue }
+        try {
+            std.sys.Fs.remove_tree(dir)?
+            let _ = print("Cleared cache for language $language\n")
+        } catch { std.sys.IoError { kind, .. } => { let _ = print("Error: Unable to delete cache directory $dir: $kind\n") } }
+    }
+}
+
+/// For each platform that has the page, the version in the first language that has it.
+fn cached(root: str, name: str, platforms: Vec<str>, languages: Vec<str>, max_hours: Option<i64>) -> Vec<store.Page>
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let out: Vec<store.Page> = []
+    for platform in platforms {
+        for language in languages {
+            let path = store.page_path(root, name, platform, language)
+            let found = match max_hours { .Some(h) => store.load_recent(path, h), .None => store.load(path) }
+            if found is .Some(text) { out.push(store.Page { platform: platform.clone(), text }); break }
+        }
+    }
+    out
+}
+
+/// What the servers have of a page for one platform.
+priv struct Download { page: Option<store.Page> = .None, error: str = "", fatal: bool = false }
+
+priv fn download(c: Config, source: str, name: str, platform: str, languages: Vec<str>, route: fetch.Route, trust: std.sync.Shared<tls.TrustStore>) -> Download needs { Web } {
+    let out = Download {}
+    for language in languages {
+        let path = store.page_path(c.root, name, platform, language)
+        try {
+            let text = fetch.get(page_url(source, name, platform, language), route, trust, 10_000)?
+            if c.use_cache { store.save(c.root, name, platform, language, text) }
+            return Download { page: .Some(store.Page { platform: platform.clone(), text }) }
+        } catch {
+            e => {
+                // An old copy is better than none.
+                if c.use_cache && store.load(path) is .Some(text) { return Download { page: .Some(store.Page { platform: platform.clone(), text }) } }
+                match e {
+                    .Loop { .. } => { out.error = e.text() }
+                    .Status { code } => { if code != 404 { out.error = e.text() } }
+                    .NoFile { .. } => { if !c.pages_url.starts_with("file://") { out.error = e.text() } }
+                    // Waiting again for every other platform would take minutes.
+                    .Url { why: "timed out" } => return Download { error: "Error fetching from tldr: ${e.text()}", fatal: true }
+                    .Url { .. } => { if !c.pages_url.starts_with("file://") { out.error = e.text() } }
+                    .BadUrl { .. } => return Download { error: e.text(), fatal: true }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Asks for the platforms over three connections at a time. More can overrun a small server, whose
+/// missing answers would look like missing pages.
+fn downloads(c: Config, source: str, name: str, platforms: Vec<str>, languages: Vec<str>, route: fetch.Route) -> Vec<Download> needs { Web } {
+    let trust = wire.trust_for(source)
+    defer trust.release()
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < platforms.len() { starts.push(at); at += 3 }
+    let parts = std.tasks.par_map(starts.view_of(), { start =>
+        let part: Vec<Download> = []
+        let end = if start + 3 < platforms.len() { start + 3 } else { platforms.len() }
+        for i in start..end {
+            part.push(download(c, source, name, platforms[i], languages, route, trust))
+            if part[part.len() - 1].fatal { break }
+        }
+        part
+    })
+    let out: Vec<Download> = []
+    for part in parts { for d in part { out.push(d.clone()) } }
+    out
+}
+
+/// Waits for Ctrl-C, or for the work it races to be done.
+priv fn interrupted() needs { std.sys.Signals } {
+    let signals = std.sys.Signals.open([.Int]) catch { _ => return }
+    defer signals.close() ?? ()
+    while !std.tasks.scope_cancelled() {
+        if (std.sys.Signals.wait(signals, .Some(5_000_000)) ?? .None) is .Some(_) { return }
+    }
+}
+
+priv fn stop() -> u8 needs { std.sys.Stdio } { print("\nExited on keyboard interrupt.\n") }
+
+priv fn width() -> u64 needs { std.sys.Env, std.sys.Tty } {
+    let set = number("COLUMNS", 0) ?? 0
+    if set > 0 { return set.to_u64() }
+    let out: std.os.Fd = std.os.from_raw(1)
+    let size = (try std.sys.Tty.winsize(out)).ok()
+    let _ = std.os.into_raw(move out)
+    if size is .Some(s) && s.cols > 0 { s.cols.to_u64() } else { 80 }
+}
+
+priv fn show(o: args.Options, name: str, pages: Vec<store.Page>, color: bool, asked: bool, host: str) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let first = pages[0].platform.clone()
+    let out = std.bytes.Bytes.with_capacity(pages[0].text.len() * 2 + 256)
+    render.page(mut out, pages[0].text, length(o.short, o.long, setting("TLDR_OPTIONS")), palette(color), o.markdown)
+    if !asked && first != host && first != "common" {
+        out.push_str(if color && !o.markdown { "${render.YELLOW}warning${render.RESET}" } else { "warning" })
+        out.push_str(": showing page from platform '$first', because '$name' does not exist in '$host' and 'common'.\n")
+    }
+    let others: Vec<str> = []
+    for i in 1..pages.len() { others.push(pages[i].platform.clone()) }
+    if others.len() == 1 { out.push_str("Found 1 page with the same name under the platform: ${others[0]}.\n") }
+    else if others.len() > 1 { out.push_str("Found ${others.len()} pages with the same name under the platforms: ${std.text.join(others, ", ")}.\n") }
+    print(out.view_of())
+}
+
+priv fn render_files(o: args.Options, color: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let colors = palette(color)
+    let out = std.bytes.Bytes.new()
+    for path in o.words {
+        let text = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => { let _ = print(out.view_of()); say("No such file: $path"); return 1 }
+        }
+        render.page(mut out, text, length(o.short, o.long, setting("TLDR_OPTIONS")), colors, o.markdown)
+    }
+    print(out.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let given = std.os.args()
+        // The original reads these before the command line, so a bad one stops everything.
+        let source = if std.sys.Env.var("TLDR_PAGES_SOURCE_LOCATION") is .Some(s) { s } else { PAGES_URL }
+        while source.ends_with("/") { source = source[0..source.len() - 1].clone() }
+        let (use_cache, max_hours, insecure): (bool, i64, bool) = try {
+            let _ = number("TLDR_NETWORK_ENABLED", 1)?
+            (number("TLDR_CACHE_ENABLED", 1)? > 0, number("TLDR_CACHE_MAX_AGE", 168)?, number("TLDR_ALLOW_INSECURE", 0)? == 1)
+        } catch { BadNumber { text } => { say("ValueError: invalid literal for int() with base 10: ${args.quoted(text)}"); return 1 } }
+        let c = Config { root: cache_root(), pages_url: source, archive_url: std.sys.Env.var("TLDR_DOWNLOAD_CACHE_LOCATION") ?? ARCHIVE_URL, use_cache, max_hours }
+
+        let o = try { args.parse(given)? } catch { args.BadUsage { why } => { say("${args.usage()}${args.PROG}: error: $why"); return 2 } }
+        if o.now is .Some(now) {
+            return match now {
+                .Help => print(args.help(width()))
+                .Version => print("${args.PROG} ${args.VERSION} (Client Specification 2.3)\n")
+                .Completion { shell } => print(completions.script(shell))
+            }
+        }
+
+        let platform = o.platform.clone()
+        let color = colors_on(o.color)
+        if platform is .None {
+            let asked = std.text.lower(setting("TLDR_PLATFORM").trim())
+            if is_platform_setting(asked) { platform = .Some(asked) }
+            else if asked.len() > 0 {
+                // Colors are decided here once, before -c is looked at, as in the original.
+                color = colors_on(false)
+                let (on, off) = if color { (render.YELLOW, render.RESET) } else { ("", "") }
+                let _ = print("${on}Warning: '$asked' is not a supported TLDR_PLATFORM environment value.\nFalling back to auto-detection.$off\n")
+            }
+        }
+        if given.len() == 0 { std.sys.Stdio.write_err_bytes(args.help(width())) ?? (); return 1 }
+        if c.root.len() == 0 && !o.render { say("${args.PROG}: set HOME or XDG_CACHE_HOME"); return 1 }
+
+        let preferred = languages.preferred(setting("TLDR_LANGUAGE"), std.sys.Env.var("LANG") ?? "C", setting("LANGUAGE"))
+        let own = preferred.clone()
+        if o.language is .Some(l) { if !own.contains(l) { own.push(l.clone()) } }
+
+        let cert = setting("TLDR_CERT")
+        if cert.starts_with("~/") { cert = "${setting("HOME")}${cert[1..cert.len()]}" }
+
+        if o.update {
+            let route = fetch.Route { proxies: proxy.from_system(), insecure }
+            let done = provide { std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, fetch.Roots(cert) } {
+                race { { update(c.root, own, c.archive_url, route); true }, { interrupted(); false } }
+            }
+            if !done { return stop() }
+        }
+        if o.clear { clear(c.root, own); return 0 }
+
+        let host = host_platform()
+        let platforms: Vec<str> = every_platform(host)
+        if platform is .Some(p) { platforms = [p.clone()] }
+        if o.list || (o.search.len() > 0 && !o.render) {
+            let from = preferred.clone()
+            if o.language is .Some(l) { from = [languages.code(l)] }
+            let names = store.names(c.root, platforms, from)
+            if o.list { return print_names(names) }
+            if names.len() == 0 { return print("Update cache, no commands to check from.\n") }
+            let wanted = std.text.lower(o.search)
+            let hits: Vec<str> = ["Similar commands found:"]
+            for name in names { if std.text.lower(name).contains(wanted) { hits.push(name.clone()) } }
+            if hits.len() > 1 { return print_names(hits) }
+            let _ = print("No commands matched your search term.\n")
+            return 1
+        }
+        if o.render { return render_files(o, color) }
+        if o.words.len() == 0 { return 0 }
+
+        let name = std.text.lower(std.text.join(o.words, "-"))
+        let asked = platform is .Some(_)
+        if !platforms.contains("common") { platforms.push("common") }
+        let wanted = preferred
+        if o.language is .Some(l) { wanted = [l.clone()] }
+        let pages: Vec<store.Page> = []
+        if c.use_cache {
+            pages = cached(c.root, name, platforms, wanted, .Some(c.max_hours))
+            if pages.len() == 0 { pages = cached(system_root(), name, platforms, wanted, .None) }
+        }
+        if pages.len() == 0 {
+            let route = fetch.Route { proxies: proxy.from_system(), insecure }
+            let from = o.source ?? c.pages_url
+            let got: Option<Vec<Download>> = provide { std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, fetch.Roots(cert) } {
+                race { .Some(downloads(c, from, name, platforms, wanted, route)), { interrupted(); .None } }
+            }
+            let .Some(all) = got else { return stop() }
+            let error = ""
+            for d in all {
+                if d.fatal { say(d.error); return 1 }
+                if d.page is .Some(page) { pages.push(store.Page { platform: page.platform.clone(), text: page.text.clone() }) }
+                if d.error.len() > 0 { error = d.error.clone() }
+            }
+            if pages.len() == 0 {
+                if error.len() > 0 { say("Error fetching from tldr: $error") }
+                else { say("`$name` documentation is not available.\nIf you want to contribute it, feel free to send a pull request to: https://github.com/tldr-pages/tldr") }
+                return 1
+            }
+        }
+        show(o, name, pages, color, asked, host)
+    }
+}

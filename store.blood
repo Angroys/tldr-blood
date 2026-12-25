@@ -1,0 +1,180 @@
+/// The page cache: `<root>/pages[.<language>]/<platform>/<name>.md`, shared with the original.
+namespace tldr.store
+
+pub struct Refused { pub why: str }
+
+/// A page and the platform it is for.
+pub struct Page { pub platform: str, pub text: Vec<u8> }
+
+/// Whether `s` is safe as one file or folder name.
+pub fn is_component(s: str) -> bool {
+    if s.len() == 0 || s.len() > 200 || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 || b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Whether every part of `path` is safe, so it stays below the folder it is joined to.
+pub fn is_inside(path: str) -> bool {
+    for part in path.split("/") { if !is_component(part) { return false } }
+    true
+}
+
+pub fn page_path(root: str, name: str, platform: str, language: str) -> str {
+    if language == "" || language == "en" { "$root/pages/$platform/$name.md" } else { "$root/pages.$language/$platform/$name.md" }
+}
+
+/// The folder with all pages of a language.
+pub fn pages_dir(root: str, language: str) -> str {
+    if language == "en" { "$root/pages" } else { "$root/pages.$language" }
+}
+
+/// The page if the cache has it, however old it is.
+pub fn load(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The page if the cache has it and it is at most `max_hours` old.
+pub fn load_recent(path: str, max_hours: i64) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Fs } {
+    let written = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.modified.ns } catch { std.sys.IoError { .. } => return .None }
+    let hours = (std.sys.Clock.wall().ns - written).to_f64() / 3_600_000_000_000.0
+    if hours > max_hours.to_f64() { return .None }
+    load(path)
+}
+
+/// `Fs.write` would sync each file to disk, which takes over a minute for all pages.
+priv fn write_page(path: str, page: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, page)?
+}
+
+/// Keeps a downloaded page. Not being able to is no error: the page can still be shown.
+pub fn save(root: str, name: str, platform: str, language: str, page: [u8]) needs { std.sys.Fs } {
+    if !is_inside(name) || !is_inside(platform) || (language.len() > 0 && !is_component(language)) { return }
+    let path = page_path(root, name, platform, language)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        write_page(path, page)?
+    } catch {
+        std.sys.IoError { .. } => {}
+        std.NotFound { .. } => {}
+    }
+}
+
+/// Page names on `platforms`, sorted, each once.
+pub fn names(root: str, platforms: Vec<str>, languages: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for platform in platforms {
+        for language in languages {
+            let entries = std.sys.Fs.list("${pages_dir(root, language)}/$platform") ?? []
+            for e in entries {
+                let n = e.name.len()
+                if n > 3 && e.name.ends_with(".md") { all.push(e.name[0..n - 3].clone()) }
+            }
+        }
+    }
+    all.sort()
+    let out: Vec<str> = []
+    for name in all {
+        if out.len() == 0 || out[out.len() - 1] != name { out.push(name.clone()) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum Member {
+    Page { platform: str, name: str }
+    /// Harmless, but not a page: the licence, a folder.
+    Other
+    /// Could be written outside the cache.
+    Unsafe
+}
+
+/// Reads an entry the way the original's pattern `(.+)/(.+)\.md` does.
+pub fn classify(path: str) -> Member {
+    let end = path.len()
+    // A folder ends in one slash.
+    if end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    if !is_inside(path[0..end].clone()) { return .Unsafe }
+    let slash = path.len()
+    while slash > 0 {
+        slash -= 1
+        if path.byte(slash) != '/' { continue }
+        let file = path[slash + 1..path.len()].clone()
+        let dot = file.len()
+        while dot > 1 {
+            dot -= 1
+            if file[dot..file.len()].starts_with(".md") {
+                return .Page { platform: path[0..slash].clone(), name: file[0..dot].clone() }
+            }
+        }
+    }
+    .Other
+}
+
+priv struct Job { index: u64, path: str }
+priv struct Part { from: u64, to: u64 }
+
+/// Unpacks a downloaded archive over the language's pages. Every entry is checked before the first
+/// one is written, so a bad archive changes nothing.
+pub fn install(root: str, language: str, archive: [u8]) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Refused }
+{
+    if language.len() > 0 && !is_component(language) { fail Refused { why: "not a language" } }
+    let options = zip.Options.default()
+    let opened = try { zip.Archive.from_bytes_with(archive, options)? } catch {
+        _ => fail Refused { why: "not a valid page archive" }
+    }
+    let entries = opened.entries()
+    let jobs: Vec<Job> = []
+    let folders: Vec<str> = []
+    for i in 0..entries.len() {
+        match classify(entries[i].path) {
+            .Unsafe => fail Refused { why: "the archive has an entry that would be written outside the cache" }
+            .Other => {}
+            .Page { platform, name } => {
+                if !folders.contains(platform) { folders.push(platform.clone()) }
+                jobs.push(Job { index: i, path: page_path(root, name, platform, language) })
+            }
+        }
+    }
+    let parts: Vec<Part> = []
+    let size: u64 = 256
+    let at: u64 = 0
+    while at < jobs.len() {
+        let to = if at + size < jobs.len() { at + size } else { jobs.len() }
+        parts.push(Part { from: at, to })
+        at = to
+    }
+    let intact = std.tasks.par_map_dynamic(parts.view_of(), 1, { part =>
+        let scratch = zip.DecodeScratch.new()
+        let page: Vec<u8> = []
+        let ok = true
+        for i in part.from..part.to {
+            page.clear()
+            let _ = opened.bytes_at_into(jobs[i].index, options, mut scratch, mut page) catch { _ => { ok = false; 0 } }
+        }
+        ok
+    })
+    if intact.contains(false) { fail Refused { why: "the archive is damaged" } }
+    for folder in folders {
+        let dir = std.path.parent(page_path(root, "x", folder, language)) ?? root
+        std.sys.Fs.make_dir_all(dir) ?? fail Refused { why: "cannot write $dir" }
+    }
+    let written = std.tasks.par_map_dynamic(parts.view_of(), 1, { part =>
+        let scratch = zip.DecodeScratch.new()
+        let page: Vec<u8> = []
+        let failed = ""
+        for i in part.from..part.to {
+            page.clear()
+            let _ = opened.bytes_at_into(jobs[i].index, options, mut scratch, mut page) catch { _ => 0 }
+            write_page(jobs[i].path, page) catch { std.sys.IoError { .. } => { failed = jobs[i].path.clone() } }
+        }
+        failed
+    })
+    for failed in written { if failed.len() > 0 { fail Refused { why: "cannot write $failed" } } }
+    jobs.len()
+}

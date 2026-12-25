@@ -1,0 +1,29 @@
+namespace tldr.args
+
+priv fn why(given: Vec<str>) -> str { try { let _ = parse(given)?; "ok" } catch { BadUsage { why } => why } }
+
+test "options, also joined and shortened" {
+    let o = parse(["-lplinux", "Git", "checkout", "--sea=x", "-L", "de"])?
+    assert o.list
+    assert o.platform == .Some("linux")
+    assert o.language == .Some("de")
+    assert o.search == "x"
+    assert std.text.join(o.words, "-") == "Git-checkout"
+    assert parse(["--", "-z"])?.words[0] == "-z"
+    assert parse(["--print-completion", "zsh"])?.now is .Some(.Completion { shell: "zsh" })
+    assert parse(["--ver"])?.now is .Some(.Version)
+}
+
+test "errors in the original's words" {
+    assert why(["--nope"]) == "unrecognized arguments: --nope"
+    assert why(["--l"]) == "ambiguous option: --l could match --list, --language, --long-options"
+    assert why(["--list=1"]) == "argument -l/--list: ignored explicit argument '1'"
+    assert why(["--source"]) == "argument -s/--source: expected one argument"
+    assert why(["-p"]) == "argument -p/--platform: expected 1 argument"
+    assert why(["--print-completion", "x"]) == "argument --print-completion: invalid choice: 'x' (choose from 'bash', 'zsh', 'tcsh', 'fish', 'powershell')"
+}
+
+test "help fits its width" {
+    for line in help(60).lines() { assert line.len() <= 60 }
+    assert help(80).starts_with("usage: tldr-blood command [options]\n")
+}

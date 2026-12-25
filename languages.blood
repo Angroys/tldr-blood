@@ -1,0 +1,35 @@
+/// Page languages, from the environment as the client specification describes.
+namespace tldr.languages
+
+/// `de_AT.UTF-8` becomes `de`; only the regional variants that have their own pages stay.
+pub fn code(locale: str) -> str {
+    let base = locale.split(".")[0].clone()
+    if base == "pt" { return "pt_PT" }
+    if base == "pt_PT" || base == "pt_BR" || base == "zh_TW" { return base }
+    base.split("_")[0].clone()
+}
+
+/// The languages to try in order: TLDR_LANGUAGE, then LANGUAGE and LANG (LANGUAGE counts only
+/// when LANG is set), then English. An empty LANG counts as a language without a name, and
+/// repeats in LANGUAGE stay, as in the original.
+pub fn preferred(own: str, lang: str, language: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let base = code(lang)
+    if base != "C" && base != "POSIX" {
+        for l in language.split(":") {
+            if l.len() > 0 && l != "C" && l != "POSIX" { out.push(code(l)) }
+        }
+        if !out.contains(base) { out.push(base) }
+    }
+    let first = code(own)
+    if first.len() > 0 {
+        let rest: Vec<str> = [first.clone()]
+        let dropped = false
+        for l in out {
+            if !dropped && l == first { dropped = true } else { rest.push(l.clone()) }
+        }
+        out = rest
+    }
+    if !out.contains("en") { out.push("en") }
+    out
+}

@@ -1,0 +1,89 @@
+namespace tldr.render
+
+priv fn shown(text: str, length: Length, p: Palette) -> str {
+    let out = std.bytes.Bytes.new()
+    page(mut out, std.bytes.of_str(text), length, p, false)
+    out.to_str() ?? "bad"
+}
+
+priv fn cmd(text: str, length: Length) -> str {
+    let s = shown("`$text`", length, Palette {})
+    s.trim().clone()
+}
+
+test "a whole page" {
+    let text = "# foo bar\n\n> Does foo.\n> More: <https://example.test>.\n\n- Run `foo` on a file:\n\n`foo {{file}}`\n"
+    assert shown(text, .Long, Palette {}) == "\n  foo bar\n\n  Does foo.\n  More: https://example.test.\n\n  - Run foo on a file:\n    foo file\n\n"
+}
+
+test "option placeholders" {
+    assert cmd("foo {{[-a|--all]}} {{x}}", .Long) == "foo --all x"
+    assert cmd("foo {{[-a|--all]}} {{x}}", .Short) == "foo -a x"
+    assert cmd("foo {{[-a|--all]}} {{x}}", .Both) == "foo [-a|--all] x"
+    assert cmd("foo {{[-a|--all]}}{{[-b|--by]}}", .Short) == "foo -a-b"
+    assert cmd("foo {{[abc]}} {{[a|]}}", .Long) == "foo [abc] [a|]"
+}
+
+test "braces inside and around placeholders" {
+    assert cmd("git show {{stash@{0}}}", .Long) == "git show stash@{0}"
+    assert cmd(r"foo '\{\{.A\}\}\{\{.B\}\}' {{c}}", .Long) == "foo '{{.A}}{{.B}}' c"
+    assert cmd(r"foo \\{{host}}\{{share}}", .Long) == r"foo \\host\share"
+    assert cmd("foo {{open", .Long) == "foo {{open"
+    assert cmd("foo {{}}", .Long) == "foo {{}}"
+    assert cmd("awk '{print}'", .Long) == "awk '{print}'"
+}
+
+test "colors, byte for byte as termcolor writes them" {
+    let p = Palette { on: true, name: style("bold"), example: style("green"), command: style("red"), parameter: style("blue on_white underline") }
+    assert shown("# a\n- b `c`:\n`d {{e}}`", .Long, p) == "\n  \x1b[1ma\x1b[0m\n\n\n  \x1b[32m- b \x1b[0m\x1b[3m\x1b[33mc\x1b[0m\x1b[23m\x1b[32m:\x1b[0m\n    \x1b[31md \x1b[0m\x1b[4;34;107me\x1b[0m\x1b[31m\x1b[0m\n\n"
+    assert style("nonsense on_nonsense  ") == ""
+    assert style("red cyan") == "\x1b[36m"
+}
+
+test "the original's bracketed parameters" {
+    let c = "pw-loopback {{[-m|--channel-map]}} '{{[FL FR]}}' {{[-i|--capture-props]}} '{{media.class=Audio/Sink}}'"
+    assert cmd(c, .Short) == "pw-loopback -m '[FL FR]' -i 'media.class=Audio/Sink'"
+    assert cmd(c, .Long) == "pw-loopback --channel-map '[FL FR]' --capture-props 'media.class=Audio/Sink'"
+    assert cmd(c, .Both) == "pw-loopback [-m|--channel-map] '[FL FR]' [-i|--capture-props] 'media.class=Audio/Sink'"
+}
+
+test "the original's escaped placeholders" {
+    let c = r"example \{\{[-f|--flag]\}\} {{[-i|--input]}} {{path/to/file}}"
+    assert cmd(c, .Short) == "example {{[-f|--flag]}} -i path/to/file"
+    assert cmd(c, .Long) == "example {{[-f|--flag]}} --input path/to/file"
+    assert cmd(c, .Both) == "example {{[-f|--flag]}} [-i|--input] path/to/file"
+}
+
+test "a page cannot send escape sequences to the terminal" {
+    assert shown("# a\x1b[2Jb\x07", .Long, Palette {}) == "\n  a[2Jb\n\n\n"
+}
+
+test "odd input" {
+    assert shown("", .Long, Palette {}) == "\n\n"
+    assert shown("`", .Long, Palette {}) == "\n    \n\n"
+    assert shown("# a\r\n", .Long, Palette {}) == "\n  a\n\n\n"
+    assert shown("plain text", .Long, Palette {}) == "\n\n\n"
+    let out = std.bytes.Bytes.new()
+    page(mut out, [35, 32, 255, 10], .Long, Palette {}, false)
+    assert out.len() == 7
+}
+
+test "markdown stays as it is" {
+    let out = std.bytes.Bytes.new()
+    page(mut out, std.bytes.of_str("# a\n\n`b {{c}}`  \n"), .Long, Palette {}, true)
+    assert out.to_str()? == "# a\n\n`b {{c}}`\n\n"
+}
+
+test "the original's gem page" {
+    let p = Palette { on: true, name: style("bold"), example: style("green"), command: style("red") }
+    let text = "# gem\n\n> Interact with the package manager for the Ruby programming language.\n> More information: <https://rubygems.org>.\n\n- Install latest version of a gem\n\n`gem install {{gemname}}`\n\n- Install specific version of a gem\n\n`gem install {{gemname}} -v {{1.0.0}}`\n\n- Update a gem\n\n`gem update {{gemname}}`\n\n- List all gems\n\n`gem list`\n\n- Uninstall a gem\n\n`gem uninstall {{gemname}}`\n"
+    assert shown(text, .Both, p) == "\n  \x1b[1mgem\x1b[0m\n\n  Interact with the package manager for the Ruby programming language.\x1b[0m\n  More information: https://rubygems.org.\x1b[0m\n\n  \x1b[32m- Install latest version of a gem\x1b[0m\n    \x1b[31mgem install \x1b[0mgemname\x1b[0m\x1b[31m\x1b[0m\n\n  \x1b[32m- Install specific version of a gem\x1b[0m\n    \x1b[31mgem install \x1b[0mgemname\x1b[0m\x1b[31m -v \x1b[0m1.0.0\x1b[0m\x1b[31m\x1b[0m\n\n  \x1b[32m- Update a gem\x1b[0m\n    \x1b[31mgem update \x1b[0mgemname\x1b[0m\x1b[31m\x1b[0m\n\n  \x1b[32m- List all gems\x1b[0m\n    \x1b[31mgem list\x1b[0m\n\n  \x1b[32m- Uninstall a gem\x1b[0m\n    \x1b[31mgem uninstall \x1b[0mgemname\x1b[0m\x1b[31m\x1b[0m\n\n"
+    assert !shown(text, .Both, Palette {}).contains("\x1b")
+}
+
+test "the original's jq page" {
+    let p = Palette { on: true, name: style("bold"), example: style("green"), command: style("red") }
+    let text = "# jq\n\n> A command-line JSON processor that uses a domain-specific language.\n> More information: <https://stedolan.github.io/jq>.\n\n- Output a JSON file, in pretty-print format:\n\n`jq . {{file.json}}`\n\n- Output all elements from arrays (or all the values from objects) in a JSON file:\n\n`jq '.[]' {{file.json}}`\n\n- Read JSON objects from a file into an array, and output it (inverse of `jq .[]`):\n\n`jq --slurp . {{file.json}}`\n\n- Output the first element in a JSON file:\n\n`jq '.[0]' {{file.json}}`\n\n- Output the value of a given key of each element in a JSON text from stdin:\n\n`cat {{file.json}} | jq 'map(.{{key_name}})'`\n\n- Output the value of multiple keys as a new JSON object (assuming the input JSON has the keys `key_name` and `other_key_name`):\n\n`cat {{file.json}} | jq '{{{my_new_key}}: .{{key_name}}, {{my_other_key}}: .{{other_key_name}}}'`\n\n- Combine multiple filters:\n\n`cat {{file.json}} | jq 'unique | sort | reverse'`\n\n- Output the value of a given key to a string (and disable JSON output):\n\n`cat {{file.json}} | jq --raw-output '\"some text: \\(.{{key_name}})\"'`\n\n"
+    assert shown(text, .Both, p) == "\n  \x1b[1mjq\x1b[0m\n\n  A command-line JSON processor that uses a domain-specific language.\x1b[0m\n  More information: https://stedolan.github.io/jq.\x1b[0m\n\n  \x1b[32m- Output a JSON file, in pretty-print format:\x1b[0m\n    \x1b[31mjq . \x1b[0mfile.json\x1b[0m\x1b[31m\x1b[0m\n\n  \x1b[32m- Output all elements from arrays (or all the values from objects) in a JSON file:\x1b[0m\n    \x1b[31mjq '.[]' \x1b[0mfile.json\x1b[0m\x1b[31m\x1b[0m\n\n  \x1b[32m- Read JSON objects from a file into an array, and output it (inverse of \x1b[0m\x1b[3m\x1b[33mjq .[]\x1b[0m\x1b[23m\x1b[32m):\x1b[0m\n    \x1b[31mjq --slurp . \x1b[0mfile.json\x1b[0m\x1b[31m\x1b[0m\n\n  \x1b[32m- Output the first element in a JSON file:\x1b[0m\n    \x1b[31mjq '.[0]' \x1b[0mfile.json\x1b[0m\x1b[31m\x1b[0m\n\n  \x1b[32m- Output the value of a given key of each element in a JSON text from stdin:\x1b[0m\n    \x1b[31mcat \x1b[0mfile.json\x1b[0m\x1b[31m | jq 'map(.\x1b[0mkey_name\x1b[0m\x1b[31m)'\x1b[0m\n\n  \x1b[32m- Output the value of multiple keys as a new JSON object (assuming the input JSON has the keys \x1b[0m\x1b[3m\x1b[33mkey_name\x1b[0m\x1b[23m\x1b[32m and \x1b[0m\x1b[3m\x1b[33mother_key_name\x1b[0m\x1b[23m\x1b[32m):\x1b[0m\n    \x1b[31mcat \x1b[0mfile.json\x1b[0m\x1b[31m | jq '\x1b[0m{my_new_key\x1b[0m\x1b[31m: .\x1b[0mkey_name\x1b[0m\x1b[31m, \x1b[0mmy_other_key\x1b[0m\x1b[31m: .\x1b[0mother_key_name\x1b[0m}\x1b[31m'\x1b[0m\n\n  \x1b[32m- Combine multiple filters:\x1b[0m\n    \x1b[31mcat \x1b[0mfile.json\x1b[0m\x1b[31m | jq 'unique | sort | reverse'\x1b[0m\n\n  \x1b[32m- Output the value of a given key to a string (and disable JSON output):\x1b[0m\n    \x1b[31mcat \x1b[0mfile.json\x1b[0m\x1b[31m | jq --raw-output '\"some text: \\(.\x1b[0mkey_name\x1b[0m\x1b[31m)\"'\x1b[0m\n\n"
+    assert !shown(text, .Both, Palette {}).contains("\x1b")
+}

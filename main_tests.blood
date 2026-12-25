@@ -1,0 +1,13 @@
+namespace tldr
+
+test "small helpers" {
+    assert archive_url("http://x.test/tldr.zip", "de") == "http://x.test/tldr-pages.de.zip"
+    assert page_url("http://x.test/pages", "c++", "common", "en") == "http://x.test/pages/common/c%2B%2B.md"
+    assert page_url("http://x.test/pages", "tar", "osx", "de") == "http://x.test/pages.de/osx/tar.md"
+    assert length(true, true, "short") == .Both
+    assert length(false, false, "") == .Long
+    assert length(false, false, "short") == .Short
+    assert std.text.join(every_platform("linux"), " ") == "linux common android freebsd netbsd openbsd osx sunos windows"
+    assert is_platform_setting("macos")
+    assert !is_platform_setting("common")
+}

@@ -1,0 +1,155 @@
+/// Shell completion scripts for `--print-completion`. They complete options, their fixed values,
+/// files after `--render`, and page names from `--list`.
+namespace tldr.completions
+
+pub fn script(shell: str) -> str {
+    match shell {
+        "bash" => BASH
+        "zsh" => ZSH
+        "tcsh" => TCSH
+        "fish" => FISH
+        _ => POWERSHELL
+    }
+}
+
+const BASH: str = r##"# bash completion for tldr-blood
+# Save it as ~/.local/share/bash-completion/completions/tldr-blood
+_tldr_blood() {
+  local word="${COMP_WORDS[COMP_CWORD]}" before="${COMP_WORDS[COMP_CWORD-1]}" w files=0
+  COMPREPLY=()
+  if [[ $word == = ]]; then
+    word=
+  elif [[ $before == = ]]; then
+    before="${COMP_WORDS[COMP_CWORD-2]}"
+  fi
+  case "$before" in
+    -p|--platform)
+      COMPREPLY=($(compgen -W "android freebsd linux netbsd openbsd osx sunos windows common" -- "$word")); return ;;
+    --print-completion)
+      COMPREPLY=($(compgen -W "bash zsh tcsh fish powershell" -- "$word")); return ;;
+    -s|--source|-L|--language|--search)
+      return ;;
+  esac
+  if [[ $word == -* ]]; then
+    COMPREPLY=($(compgen -W "-h --help -v --version --search -u --update --update_cache -k --clear-cache -p --platform -l --list -s --source -c --color -r --render -L --language -m --markdown --short-options --long-options --print-completion" -- "$word"))
+    return
+  fi
+  for w in "${COMP_WORDS[@]}"; do
+    [[ $w == -r || $w == --render ]] && files=1
+  done
+  if [[ $files == 1 ]]; then
+    local IFS=$'\n'
+    COMPREPLY=($(compgen -f -- "$word"))
+  else
+    COMPREPLY=($(compgen -W "$(tldr-blood --list 2>/dev/null)" -- "$word"))
+  fi
+}
+complete -F _tldr_blood tldr-blood
+"##
+
+const ZSH: str = r##"#compdef tldr-blood
+# zsh completion for tldr-blood
+# Save it as _tldr-blood in a folder of your $fpath
+_tldr_blood_pages() {
+  if (( ${words[(I)-r]} || ${words[(I)--render]} )); then
+    _files
+    return
+  fi
+  local -a pages
+  pages=("${(@f)$(tldr-blood --list 2>/dev/null)}")
+  # A colon would start a description.
+  pages=("${(@)pages//:/\\:}")
+  _describe 'command' pages
+}
+_tldr_blood() {
+  local -a platforms
+  platforms=(android freebsd linux netbsd openbsd osx sunos windows common)
+  _arguments -s \
+    '(- : *)'{-h,--help}'[show this help message and exit]' \
+    '(- : *)'{-v,--version}'[show the version number and exit]' \
+    '--search[Search for a specific command from a query]:keywords:' \
+    '(-u --update --update_cache)'{-u,--update,--update_cache}'[Update the local cache of pages and exit]' \
+    '(-k --clear-cache)'{-k,--clear-cache}'[Delete the local cache of pages and exit]' \
+    '(-p --platform)'{-p,--platform}'[Override the operating system]:platform:('"$platforms"')' \
+    '(-l --list)'{-l,--list}'[List all available commands for operating system]' \
+    '(-s --source)'{-s,--source}'[Override the default page source]:source:' \
+    '(-c --color)'{-c,--color}'[Override color stripping]' \
+    '(-r --render)'{-r,--render}'[Render local markdown files]' \
+    '(-L --language)'{-L,--language}'[Override the default language]:language:' \
+    '(-m --markdown)'{-m,--markdown}'[Just print the plain page file]' \
+    '--short-options[Display shortform options over longform]' \
+    '--long-options[Display longform options over shortform]' \
+    '(- : *)--print-completion[print shell completion script]:shell:(bash zsh tcsh fish powershell)' \
+    '*:command:_tldr_blood_pages'
+}
+if [[ $zsh_eval_context[-1] == loadautofunc ]]; then
+  _tldr_blood "$@"
+else
+  compdef _tldr_blood tldr-blood
+fi
+"##
+
+const TCSH: str = r##"# tcsh completion for tldr-blood
+# Add to ~/.tcshrc: source ~/.local/share/tcsh_completion/tldr-blood
+complete tldr-blood \
+  'c/--platform=/(android freebsd linux netbsd openbsd osx sunos windows common)/' \
+  'c/--print-completion=/(bash zsh tcsh fish powershell)/' \
+  'c/--/(help version search update update_cache clear-cache platform list source color render language markdown short-options long-options print-completion)/' \
+  'c/-/(h v u k p l s c r L m -)/' \
+  'n/-p/(android freebsd linux netbsd openbsd osx sunos windows common)/' \
+  'n/--platform/(android freebsd linux netbsd openbsd osx sunos windows common)/' \
+  'n/--print-completion/(bash zsh tcsh fish powershell)/' \
+  'n/{-r,--render}/f/' \
+  'n/{-s,--source,-L,--language,--search}/x:value/' \
+  'p/*/`tldr-blood --list`/'
+"##
+
+const FISH: str = r##"# fish completion for tldr-blood
+# Save it as ~/.config/fish/completions/tldr-blood.fish
+complete -c tldr-blood -f
+complete -c tldr-blood -n 'not __fish_contains_opt -s r render' -a '(tldr-blood --list 2>/dev/null)'
+complete -c tldr-blood -n '__fish_contains_opt -s r render' -F
+complete -c tldr-blood -s h -l help -d 'show this help message and exit'
+complete -c tldr-blood -s v -l version -d 'show the version number and exit'
+complete -c tldr-blood -l search -x -d 'Search for a specific command from a query'
+complete -c tldr-blood -s u -l update -l update_cache -d 'Update the local cache of pages and exit'
+complete -c tldr-blood -s k -l clear-cache -d 'Delete the local cache of pages and exit'
+complete -c tldr-blood -s p -l platform -xa 'android freebsd linux netbsd openbsd osx sunos windows common' -d 'Override the operating system'
+complete -c tldr-blood -s l -l list -d 'List all available commands for operating system'
+complete -c tldr-blood -s s -l source -x -d 'Override the default page source'
+complete -c tldr-blood -s c -l color -d 'Override color stripping'
+complete -c tldr-blood -s r -l render -d 'Render local markdown files'
+complete -c tldr-blood -s L -l language -x -d 'Override the default language'
+complete -c tldr-blood -s m -l markdown -d 'Just print the plain page file'
+complete -c tldr-blood -l short-options -d 'Display shortform options over longform'
+complete -c tldr-blood -l long-options -d 'Display longform options over shortform'
+complete -c tldr-blood -l print-completion -xa 'bash zsh tcsh fish powershell' -d 'print shell completion script'
+"##
+
+const POWERSHELL: str = r##"# PowerShell completion for tldr-blood
+# Add to your $PROFILE: tldr-blood --print-completion powershell | Out-String | Invoke-Expression
+Register-ArgumentCompleter -Native -CommandName tldr-blood -ScriptBlock {
+  param($word, $ast, $position)
+  $given = @($ast.CommandElements | ForEach-Object { $_.ToString() })
+  $before = if ($word -and $given.Count -gt 1) { $given[-2] } else { $given[-1] }
+  $found = switch -CaseSensitive -Regex ($before) {
+    '^(-p|--platform)$' { 'android', 'freebsd', 'linux', 'netbsd', 'openbsd', 'osx', 'sunos', 'windows', 'common'; break }
+    '^--print-completion$' { 'bash', 'zsh', 'tcsh', 'fish', 'powershell'; break }
+    '^(-s|--source|-L|--language|--search)$' { break }
+    default {
+      if ($word -like '-*') {
+        '-h', '--help', '-v', '--version', '--search', '-u', '--update', '--update_cache', '-k', '--clear-cache',
+        '-p', '--platform', '-l', '--list', '-s', '--source', '-c', '--color', '-r', '--render', '-L', '--language',
+        '-m', '--markdown', '--short-options', '--long-options', '--print-completion'
+      } elseif ($given -ccontains '-r' -or $given -ccontains '--render') {
+        return
+      } else {
+        tldr-blood --list 2>$null
+      }
+    }
+  }
+  $found | Where-Object { $_ -clike "$word*" } | ForEach-Object {
+    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+  }
+}
+"##

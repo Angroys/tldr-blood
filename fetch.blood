@@ -1,0 +1,113 @@
+/// Downloads over http, https and file URLs, directly or through a proxy.
+namespace tldr.fetch
+
+// As Python's urllib counts them.
+const MAX_REDIRECTS: u64 = 10
+const MAX_REPEATS: u64 = 4
+const MAX_DOWNLOAD: u64 = 134_217_728
+
+pub enum Failed {
+    /// The server answered with a status that is no success.
+    Status { code: u16 }
+    /// Redirects without an end.
+    Loop { code: u16 }
+    /// The file a `file:` URL names is not there.
+    NoFile { path: str }
+    /// Everything else that can go wrong on the way, worded as Python's urllib does.
+    Url { why: str }
+    /// A URL that makes no sense, which the original does not handle.
+    BadUrl { why: str }
+}
+
+pub fn Failed.text(f: Failed) -> str {
+    match f {
+        .Status { code } => "HTTP Error $code: ${http.reason(code)}"
+        .Loop { code } => "HTTP Error $code: The HTTP server returned a redirect error that would lead to an infinite loop.\nThe last 30x error message was:\n${http.reason(code)}"
+        .NoFile { path } => "<urlopen error [Errno 2] No such file or directory: ${tldr.args.quoted(path)}>"
+        .Url { why } => "<urlopen error $why>"
+        .BadUrl { why } => why.clone()
+    }
+}
+
+/// How to reach servers. `insecure` is only used to explain a refused certificate.
+pub struct Route { pub proxies: tldr.proxy.Settings, pub insecure: bool = false }
+
+/// With a path, trusts exactly the certificates in that PEM file instead of the system's.
+pub layer Roots(path: str): std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if path.len() == 0 { return std.sys.TlsRoots.system_roots()? }
+        let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+        .Pem { bytes }
+    }
+}
+
+priv fn certificate(route: Route, why: str) -> str {
+    let hint = if route.insecure { "; TLDR_ALLOW_INSECURE is not supported, set TLDR_CERT to the server's certificate" } else { "" }
+    "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: $why$hint"
+}
+
+priv fn read_file(url: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    let rest = url[5..url.len()].clone()
+    let path = rest.clone()
+    if rest.starts_with("//") {
+        let slash = rest.find_from("/", 2) ?? rest.len()
+        let host = rest[2..slash].clone()
+        if host.len() > 0 && host != "localhost" && host != "127.0.0.1" { fail Failed.Url { why: "file:// scheme is supported only on localhost" } }
+        path = rest[slash..rest.len()].clone()
+    }
+    let real = ""
+    std.enc.push_percent_decode_lossy(mut real, path)
+    try { std.sys.Fs.read(real)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir { fail Failed.NoFile { path: real } }
+            fail Failed.Url { why: "$kind: ${tldr.args.quoted(real)}" }
+        }
+    }
+}
+
+/// The body behind `url`, following redirects.
+pub fn get(url: str, route: Route, trust: std.sync.Shared<tls.TrustStore>, idle_ms: u64) -> Vec<u8>
+    needs { http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+    fails { Failed }
+{
+    let colon = url.find(":") ?? fail Failed.BadUrl { why: "ValueError: unknown url type: ${tldr.args.quoted(url)}" }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    if scheme.contains("/") { fail Failed.BadUrl { why: "ValueError: unknown url type: ${tldr.args.quoted(url)}" } }
+    if scheme == "file" { return read_file(url)? }
+    if scheme != "http" && scheme != "https" { fail Failed.Url { why: "unknown url type: $scheme" } }
+    let now = http.parse_url(url) catch { http.BadUrl { .. } => fail Failed.Url { why: "no host given" } }
+    let seen: Vec<str> = []
+    loop {
+        let answer = tldr.wire.fetch(route.proxies.choose(now), now, trust, idle_ms, MAX_DOWNLOAD) catch {
+            tldr.wire.Failed { why, bad_certificate } => fail Failed.Url { why: if bad_certificate { certificate(route, why) } else { why } }
+        }
+        if answer.code >= 200 && answer.code < 300 { return answer.body }
+        if !http.is_redirect(answer.code) || answer.location.len() == 0 { fail Failed.Status { code: answer.code } }
+        let next = http.resolve_location(now, answer.location) catch { _ => fail Failed.Status { code: answer.code } }
+        // Following this would drop the protection the user asked for with https.
+        if now.scheme is .Https && next.scheme is .Http { fail Failed.Url { why: "refused a redirect from https to http" } }
+        let to = http.url_text(next)
+        let repeats: u64 = 0
+        for s in seen { if s == to { repeats += 1 } }
+        if seen.len() >= MAX_REDIRECTS || repeats >= MAX_REPEATS { fail Failed.Loop { code: answer.code } }
+        seen.push(to)
+        now = next
+    }
+}
+
+/// `text` with every byte percent-encoded that Python's `quote` encodes.
+pub fn encoded(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' || b == '~' || b == '/' { out.push(text[i..i + 1]) }
+        else {
+            let v = b.to_u64()
+            out.push("%")
+            out.push(digits[v / 16..v / 16 + 1])
+            out.push(digits[v % 16..v % 16 + 1])
+        }
+    }
+    out
+}
