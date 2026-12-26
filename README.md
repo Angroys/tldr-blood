@@ -1,10 +1,6 @@
-# tldr-blood
+# tldr-blood: a tldr client alternative in Blood for command line help pages
 
-Shows short, example-based help pages for command line tools, from the
-[tldr-pages](https://github.com/tldr-pages/tldr) project. It is an independent port of the
-[tldr Python client](https://github.com/tldr-pages/tldr-python-client) to
-[Blood](https://github.com/anomalyco/blood), with the same options, environment variables, output and
-exit codes. It is not endorsed by either project.
+tldr-blood is an independent port of the [tldr Python client](https://github.com/tldr-pages/tldr-python-client) to [Blood](https://github.com/anomalyco/blood) that shows short, example-based help pages for command line tools from [tldr-pages](https://github.com/tldr-pages/tldr). It is for terminal users on Apple silicon Macs who want faster page lookups and lower memory use without running Python, using the same options, environment variables, exit codes and cache folder (`$XDG_CACHE_HOME/tldr` or `~/.cache/tldr`). No pages come with the program, and it is not endorsed by either project. Blood is an early pre-alpha language and its TLS is unaudited, so treat downloaded pages as you would any unverified download.
 
 ```sh
 tldr-blood git checkout        # from the cache, or downloaded
@@ -24,6 +20,8 @@ the program.
 
 Blood is an early pre-alpha language and its TLS is unaudited, so treat downloaded pages as you would
 any unverified download.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -96,3 +94,17 @@ both.
 MIT, see [LICENSE](LICENSE). The behaviour, texts and rendering rules are translated from the
 [tldr Python client](https://github.com/tldr-pages/tldr-python-client) by Felix Yan and the
 tldr-pages contributors. The pages have their own licence, CC BY 4.0.
+
+## Questions
+
+### Can tldr-blood replace the tldr Python client?
+
+It matches the tldr Python client on 8,715 tested English and German pages and 692 of 701 tested command lines, and it shares the same cache folder so there is nothing extra to set up. However, Blood is an early pre-alpha language with unaudited TLS, downloading from GitHub has not been tested, and it does not support TLDR_ALLOW_INSECURE=1, servers without TLS 1.3, or ftp:// page sources. You also need Blood 0.0.23 and the Xcode Command Line Tools on Apple silicon to build it.
+
+### How fast is tldr-blood compared to the tldr Python client?
+
+In measurements by this project against the Python client 3.4.4 on Python 3.13 with a local server on a heavily loaded Mac, showing a cached page took 10 ms and 2.5 MiB peak memory versus 143 ms and 30 MiB for Python. Running --search git took 34 ms and 3.5 MiB versus 433 ms and 32 MiB, and --list took 12 ms and 3.6 MiB versus 230 ms and 32 MiB. The first https request still takes about 0.1 s of processor time in both to load system certificates.
+
+### How does tldr-blood differ from the tldr Python client in safety and output?
+
+On purpose, tldr-blood checks an entire update archive before writing files, refuses entries or names that escape the cache, blocks https to http redirects, and withholds control characters from the terminal except with --markdown. It also keeps a fixed order for --list and same-name notes, prints one-line errors instead of Python tracebacks, and uses its own completion scripts instead of shtab. Because Blood's TLS is unaudited and supports TLS 1.3 only, treat downloaded pages as unverified.
